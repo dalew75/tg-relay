@@ -432,7 +432,9 @@ async def allow_source_id(target, label, kind, event=None):
     await save_allowlist(event)
     await publish_source_event(target)
     if config.IMPORT_ON_ALLOW and not was_allowed:
-        asyncio.create_task(import_after_allow(target))
+        task = asyncio.create_task(import_after_allow(target))
+        import_tasks.add(task)
+        task.add_done_callback(import_tasks.discard)
     return entry, destinations
 
 
@@ -632,6 +634,31 @@ def build_payload(msg, holder, source_id, real_chat_id, channel_name, user_id, u
 MAX_HISTORY_PAGE = 100
 MAX_IMPORT = 1000
 HISTORY_BATCH = 50
+# NATS refuses messages over max_payload (1 MB by default): batches and history replies stay under this many bytes
+HISTORY_BYTES = 512 * 1024
+# Imports started on allow, kept referenced so asyncio doesn't drop them half-way
+import_tasks = set()
+
+
+def encoded(obj):
+    """JSON bytes, UTF-8 as is (escaped non-ASCII would triple the size of Cyrillic, CJK and emoji)."""
+    return json.dumps(obj, ensure_ascii=False).encode()
+
+
+def byte_batches(payloads, envelope):
+    """Split `payloads` into batches of at most HISTORY_BATCH whose encoded `envelope(batch)` stays under
+    HISTORY_BYTES (one oversized message still goes alone)."""
+    batches, batch = [], []
+    for payload in payloads:
+        trial = batch + [payload]
+        if batch and (len(trial) > HISTORY_BATCH or len(encoded(envelope(trial))) > HISTORY_BYTES):
+            batches.append(batch)
+            batch = [payload]
+        else:
+            batch = trial
+    if batch or not batches:
+        batches.append(batch)
+    return batches
 
 
 async def history_source(request):
@@ -719,7 +746,12 @@ async def history_api(request):
         )
     except RPCError as error:
         return {"ok": False, "error": f"Telegram refused the history request: {error}"}
-    return {"ok": True, "messages": payloads, "oldestId": oldest_id, "more": more}
+    # Keep the reply under NATS's size limit: drop the oldest ones (the caller asks again from oldestId).
+    reply = {"ok": True, "messages": payloads, "oldestId": oldest_id, "more": more}
+    while len(payloads) > 1 and len(encoded(reply)) > HISTORY_BYTES:
+        payloads = payloads[1:]
+        reply = {"ok": True, "messages": payloads, "oldestId": payloads[0]["messageId"], "more": True}
+    return reply
 
 
 async def import_history(entry, entity, source_id, before, limit):
@@ -732,18 +764,18 @@ async def import_history(entry, entity, source_id, before, limit):
             payloads, oldest_id, more = fetched
         else:
             payloads = [{**p, "channelName": channel_name} for p in fetched[0]]
-        for start in range(0, max(len(payloads), 1), HISTORY_BATCH):
-            batch = payloads[start:start + HISTORY_BATCH]
-            await nats_client.publish(
-                config.HISTORY_SUBJECT,
-                json.dumps({
-                    "sourceId": source_id,
-                    "realChatId": get_peer_id(entity),
-                    "channelName": channel_name,
-                    "messages": batch,
-                    "final": start + HISTORY_BATCH >= len(payloads),
-                }).encode(),
-            )
+        def envelope(batch, final=False):
+            return {
+                "sourceId": source_id,
+                "realChatId": get_peer_id(entity),
+                "channelName": channel_name,
+                "messages": batch,
+                "final": final,
+            }
+
+        batches = byte_batches(payloads, envelope)
+        for n, batch in enumerate(batches):
+            await nats_client.publish(config.HISTORY_SUBJECT, encoded(envelope(batch, n == len(batches) - 1)))
     payloads, oldest_id, more = fetched
     logger.info("Imported %d history messages from %s (more: %s)", len(payloads), source_id, more)
     return len(payloads), oldest_id, more
@@ -761,6 +793,9 @@ async def import_api(request):
         count, oldest_id, more = await import_history(entry, entity, source_id, before, limit)
     except RPCError as error:
         return {"ok": False, "error": f"Telegram refused the history request: {error}"}
+    except Exception as error:
+        logger.error("History import for %s failed: %s", source_id, type(error).__name__)
+        return {"ok": False, "error": f"the history import failed part-way ({type(error).__name__}); try again"}
     return {"ok": True, "count": count, "oldestId": oldest_id, "more": more}
 
 
@@ -787,7 +822,7 @@ def json_handler(api, name):
             response = {"ok": False, "error": str(error)}
         if msg.reply:
             try:
-                await msg.respond(json.dumps(response).encode())
+                await msg.respond(encoded(response))
             except Exception as error:
                 logger.error("Unable to answer %s request: %s", name, error)
     return handle

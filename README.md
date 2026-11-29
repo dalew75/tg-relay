@@ -288,17 +288,17 @@ Older messages of an **allowed** source, so the portal can show a chat's past
 and not only what arrived after it was approved. Both subjects take
 `{chatId | sourceId, before?, limit?}`:
 - `before` is a Telegram message id; only messages older than it come back. Leave it out to start from the newest.
-- Service lines (joins, pins) and media without text are skipped, as the live relay skips them.
+- Service lines (joins, pins) and media without text are skipped. The live relay publishes those with empty text, and subscriptions drops them.
 - Non-allowed sources and `MGMT_GROUP` are refused.
 
 - `HISTORY_API_SUBJECT` (default `tg-relay.history`) **reads** a page and stores nothing:
-  - `limit` defaults to 50, at most 100.
+  - `limit` defaults to 50, at most 100. A reply over 512 KB drops its oldest messages (`more: true`, `oldestId` = the oldest it kept).
   - Reply: `{"ok": true, "messages": [...], "oldestId": 120, "more": true}`.
   - `messages` are oldest first, in the `NATS_SUBJECT` payload shape.
 - `IMPORT_SUBJECT` (default `tg-relay.import`) **imports**:
   - `limit` defaults to `IMPORT_LIMIT` (200), at most 1000.
-  - The messages are published on `HISTORY_SUBJECT` (default `telegram-history`) in batches of 50, oldest first, once per destination: `{"sourceId", "realChatId", "channelName", "messages": [...], "final": bool}`.
-  - The subscriptions bridge stores them in conversations, before the chat's existing lines and without duplicates. Unlike `telegram-chat-data`, nothing is notified or spoken.
+  - The messages are published on `HISTORY_SUBJECT` (default `telegram-history`) in batches of up to 50 and under 512 KB, oldest first, once per destination: `{"sourceId", "realChatId", "channelName", "messages": [...], "final": bool}`.
+  - The subscriptions bridge stores them in conversations. Only messages older than the chat's oldest line go in, in front of it, and nothing is doubled. In a chat approved long ago, the first imports therefore mostly re-read what is already stored. Unlike `telegram-chat-data`, nothing is notified or spoken.
   - Reply: `{"ok": true, "count": 180, "oldestId": 120, "more": true}`.
 - When a source becomes allowed (Sources API `allow` or `/allow`), its last `IMPORT_LIMIT` messages are imported by themselves. Set `IMPORT_ON_ALLOW=false` to turn that off.
 
