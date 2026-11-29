@@ -47,6 +47,11 @@ Common optional variables:
 | `SEND_SUBJECT` | `tg-relay.send` | NATS request/reply subject of the [Send API](#send-api) |
 | `REACT_SUBJECT` | `tg-relay.react` | NATS request/reply subject of the [React API](#react-api) |
 | `REACTIONS_SUBJECT` | `telegram-reactions` | Where reaction counts on messages in allowed sources are published |
+| `HISTORY_API_SUBJECT` | `tg-relay.history` | Request/reply: a page of an allowed source's older messages ([History API](#history-api)) |
+| `IMPORT_SUBJECT` | `tg-relay.import` | Request/reply: import older messages into the store ([History API](#history-api)) |
+| `HISTORY_SUBJECT` | `telegram-history` | Where imported history batches are published |
+| `IMPORT_LIMIT` | `200` | Messages imported by default (and when a source is allowed) |
+| `IMPORT_ON_ALLOW` | `true` | Import a source's recent history when it becomes allowed |
 
 Why do I have to register an App?
 ---------------------------------
@@ -275,6 +280,35 @@ nats req tg-relay.send '{"chatId": "-1001234567890", "text": "hi from the portal
 
 Messages sent this way are **not** published again when `RELAY_OUTGOING=true`
 echoes them: the app that sent them stores its own copy.
+
+History API <a name="history-api"></a>
+-------------------------------------
+
+Older messages of an **allowed** source, so the portal can show a chat's past
+and not only what arrived after it was approved. Both subjects take
+`{chatId | sourceId, before?, limit?}`:
+- `before` is a Telegram message id; only messages older than it come back. Leave it out to start from the newest.
+- Service lines (joins, pins) and media without text are skipped, as the live relay skips them.
+- Non-allowed sources and `MGMT_GROUP` are refused.
+
+- `HISTORY_API_SUBJECT` (default `tg-relay.history`) **reads** a page and stores nothing:
+  - `limit` defaults to 50, at most 100.
+  - Reply: `{"ok": true, "messages": [...], "oldestId": 120, "more": true}`.
+  - `messages` are oldest first, in the `NATS_SUBJECT` payload shape.
+- `IMPORT_SUBJECT` (default `tg-relay.import`) **imports**:
+  - `limit` defaults to `IMPORT_LIMIT` (200), at most 1000.
+  - The messages are published on `HISTORY_SUBJECT` (default `telegram-history`) in batches of 50, oldest first, once per destination: `{"sourceId", "realChatId", "channelName", "messages": [...], "final": bool}`.
+  - The subscriptions bridge stores them in conversations, before the chat's existing lines and without duplicates. Unlike `telegram-chat-data`, nothing is notified or spoken.
+  - Reply: `{"ok": true, "count": 180, "oldestId": 120, "more": true}`.
+- When a source becomes allowed (Sources API `allow` or `/allow`), its last `IMPORT_LIMIT` messages are imported by themselves. Set `IMPORT_ON_ALLOW=false` to turn that off.
+
+```sh
+nats req tg-relay.history '{"sourceId": 1234567890, "limit": 20}'
+nats req tg-relay.import '{"sourceId": 1234567890, "before": 120}'
+```
+
+Every payload (live and history) also carries `date` (ISO 8601, UTC). When the
+message answers another one, it also carries `replyToMessageId`.
 
 React API and reactions <a name="react-api"></a>
 -----------------------------------------------

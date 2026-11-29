@@ -94,6 +94,8 @@ async def setup():
     await nats_client.subscribe(config.SOURCES_SUBJECT, cb=handle_sources_request)
     await nats_client.subscribe(config.SEND_SUBJECT, cb=handle_send_request)
     await nats_client.subscribe(config.REACT_SUBJECT, cb=handle_react_request)
+    await nats_client.subscribe(config.HISTORY_API_SUBJECT, cb=json_handler(history_api, "History"))
+    await nats_client.subscribe(config.IMPORT_SUBJECT, cb=json_handler(import_api, "Import"))
 
     for x in config.RELAY_MAP.split(','):
         if not x:
@@ -157,15 +159,16 @@ def get_chat_link(event):
     return None
 
 
-def get_message_link(event):
-    if event.chat is None:
+def get_message_link(holder, message_id):
+    """Link to message `message_id`; `holder` is a NewMessage event or a Message (both have chat / is_channel / is_group)."""
+    if holder.chat is None:
         return None
-    username = getattr(event.chat, 'username', None)
+    username = getattr(holder.chat, 'username', None)
     if username:
-        return f"https://t.me/{username}/{event.message.id}"
-    if event.is_channel or event.is_group:
-        chat_id = str(event.chat.id).replace('-100', '')
-        return f"https://t.me/c/{chat_id}/{event.message.id}"
+        return f"https://t.me/{username}/{message_id}"
+    if holder.is_channel or holder.is_group:
+        chat_id = str(holder.chat.id).replace('-100', '')
+        return f"https://t.me/c/{chat_id}/{message_id}"
     return None
     
 def extract_ca(text):
@@ -313,7 +316,7 @@ async def notify_mgmt_group(event, source_id):
         chat_id=event.chat_id,
         message_preview=message_preview(event),
         chat_link=get_chat_link(event),
-        message_link=get_message_link(event),
+        message_link=get_message_link(event, event.message.id),
     )
     try:
         await client.send_message(
@@ -409,7 +412,9 @@ def note_activity(event, source_id):
 
 
 async def allow_source_id(target, label, kind, event=None):
-    """Allow `target`; `label` may list comma-separated destinations. Returns (entry, destinations)."""
+    """Allow `target`; `label` may list comma-separated destinations. Returns (entry, destinations).
+    A source that wasn't allowed before gets its recent history imported (IMPORT_ON_ALLOW)."""
+    was_allowed = is_allowed(allowlist.get(target))
     derived = label or await derive_label(target)
     destinations = (
         [destination.strip() for destination in label.split(",") if destination.strip()]
@@ -426,6 +431,8 @@ async def allow_source_id(target, label, kind, event=None):
     )
     await save_allowlist(event)
     await publish_source_event(target)
+    if config.IMPORT_ON_ALLOW and not was_allowed:
+        asyncio.create_task(import_after_allow(target))
     return entry, destinations
 
 
@@ -590,6 +597,200 @@ async def handle_send_request(msg):
             await msg.respond(json.dumps(response).encode())
         except Exception as error:
             logger.error("Unable to answer send request: %s", error)
+
+
+def build_payload(msg, holder, source_id, real_chat_id, channel_name, user_id, username, display_name):
+    """The `telegram-chat-data` payload for Telegram message `msg`. Live messages and history share it, so both
+    land in the same conversation. `holder` is the NewMessage event or the Message itself (for the link)."""
+    text = msg.message or ""
+    payload = {
+        "chatId": source_id,
+        "realChatId": real_chat_id,
+        "channelName": channel_name,
+        "messageId": msg.id,
+        "message": text,
+        "messageLink": get_message_link(holder, msg.id),
+        "userId": user_id,
+        "username": username,
+        "displayName": display_name,
+        "isOutgoing": bool(msg.out),
+        "date": msg.date.isoformat() if msg.date else None,
+    }
+    reply_to_id = getattr(msg.reply_to, "reply_to_msg_id", None) if msg.reply_to else None
+    if reply_to_id:
+        payload["replyToMessageId"] = reply_to_id
+    contract_address = extract_ca(text)
+    if contract_address:
+        payload["contractAddress"] = contract_address
+    if re.search(r"pump\.fun", text, re.IGNORECASE):
+        payload["isTradeable"] = True
+    return payload
+
+
+# --- History API (tg-relay.history / tg-relay.import) -------------------------------------------------------
+
+MAX_HISTORY_PAGE = 100
+MAX_IMPORT = 1000
+HISTORY_BATCH = 50
+
+
+async def history_source(request):
+    """(entry, entity, source_id) for an allowed source named by `sourceId` or `chatId`; raises ValueError."""
+    if request.get("sourceId") is not None:
+        raw, what = request.get("sourceId"), "sourceId"
+    elif request.get("chatId") is not None:
+        raw, what = request.get("chatId"), "chatId"
+    else:
+        raise ValueError("chatId or sourceId is required")
+    try:
+        number = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{what} must be a numeric id")
+    source_id = number if what == "sourceId" else source_id_from_chat_id(number)
+    if mgmt_group_id is not None and source_id == mgmt_group_id:
+        raise ValueError("MGMT_GROUP is never relayed")
+    entry = allowlist.get(source_id)
+    if not is_allowed(entry):
+        raise ValueError(f"{source_id} is not an allowed source")
+    entity = await dialog_entity(source_id)
+    if entity is None:
+        raise ValueError(f"no open Telegram chat for source {source_id}")
+    return entry, entity, source_id
+
+
+def optional_message_id(request, key):
+    """A positive message id from `request[key]`, or 0 when absent (0 = start from the newest)."""
+    value = request.get(key)
+    if value is None:
+        return 0
+    try:
+        value = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a message id")
+    if value < 1:
+        raise ValueError(f"{key} must be a message id")
+    return value
+
+
+def optional_limit(request, default, most):
+    value = request.get("limit")
+    if value is None:
+        return default
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError("limit must be a positive whole number")
+    return min(value, most)
+
+
+async def fetch_history(entity, source_id, channel_name, before, limit):
+    """Up to `limit` messages older than message id `before` (0 = from the newest), oldest first, text only.
+    Returns (payloads, oldest_id, more); `more` = Telegram may have older ones."""
+    real_chat_id = get_peer_id(entity)
+    payloads = []
+    seen = 0
+    oldest_id = None
+    async for msg in client.iter_messages(entity, limit=limit, offset_id=before):
+        seen += 1
+        oldest_id = msg.id if oldest_id is None else min(oldest_id, msg.id)
+        if not isinstance(msg, types.Message) or not msg.message:
+            # Service lines (joins, pins) and media without text are skipped, as the live relay does.
+            continue
+        username, display_name = await resolve_sender(msg)
+        user_id = msg.sender_id
+        if user_id is None and msg.out:
+            user_id = my_id
+        payloads.append(
+            build_payload(msg, msg, source_id, real_chat_id, channel_name, user_id, username, display_name)
+        )
+    payloads.reverse()
+    return payloads, oldest_id, seen >= limit
+
+
+async def history_api(request):
+    """`{chatId | sourceId, before?, limit?}` -> `{ok, messages (oldest first), oldestId, more}`. Reads only."""
+    try:
+        entry, entity, source_id = await history_source(request)
+        before = optional_message_id(request, "before")
+        limit = optional_limit(request, 50, MAX_HISTORY_PAGE)
+    except ValueError as error:
+        return {"ok": False, "error": str(error)}
+    try:
+        payloads, oldest_id, more = await fetch_history(
+            entity, source_id, entry["destinations"][0], before, limit
+        )
+    except RPCError as error:
+        return {"ok": False, "error": f"Telegram refused the history request: {error}"}
+    return {"ok": True, "messages": payloads, "oldestId": oldest_id, "more": more}
+
+
+async def import_history(entry, entity, source_id, before, limit):
+    """Publish up to `limit` older messages on HISTORY_SUBJECT for each destination, in batches (oldest first),
+    so the store can put them before what it has. Returns (count, oldest_id, more)."""
+    fetched = None
+    for channel_name in entry["destinations"]:
+        if fetched is None:
+            fetched = await fetch_history(entity, source_id, channel_name, before, limit)
+            payloads, oldest_id, more = fetched
+        else:
+            payloads = [{**p, "channelName": channel_name} for p in fetched[0]]
+        for start in range(0, max(len(payloads), 1), HISTORY_BATCH):
+            batch = payloads[start:start + HISTORY_BATCH]
+            await nats_client.publish(
+                config.HISTORY_SUBJECT,
+                json.dumps({
+                    "sourceId": source_id,
+                    "realChatId": get_peer_id(entity),
+                    "channelName": channel_name,
+                    "messages": batch,
+                    "final": start + HISTORY_BATCH >= len(payloads),
+                }).encode(),
+            )
+    payloads, oldest_id, more = fetched
+    logger.info("Imported %d history messages from %s (more: %s)", len(payloads), source_id, more)
+    return len(payloads), oldest_id, more
+
+
+async def import_api(request):
+    """`{chatId | sourceId, before?, limit?}` -> publishes the history, replies `{ok, count, oldestId, more}`."""
+    try:
+        entry, entity, source_id = await history_source(request)
+        before = optional_message_id(request, "before")
+        limit = optional_limit(request, config.IMPORT_LIMIT, MAX_IMPORT)
+    except ValueError as error:
+        return {"ok": False, "error": str(error)}
+    try:
+        count, oldest_id, more = await import_history(entry, entity, source_id, before, limit)
+    except RPCError as error:
+        return {"ok": False, "error": f"Telegram refused the history request: {error}"}
+    return {"ok": True, "count": count, "oldestId": oldest_id, "more": more}
+
+
+async def import_after_allow(source_id):
+    """A newly allowed chat starts with its recent past (IMPORT_ON_ALLOW)."""
+    try:
+        result = await import_api({"sourceId": source_id})
+        if not result.get("ok"):
+            logger.warning("History import for %s failed: %s", source_id, result.get("error"))
+    except Exception as error:
+        logger.error("History import for %s failed: %s", source_id, error)
+
+
+def json_handler(api, name):
+    """A NATS callback that answers a JSON request with `await api(request)`."""
+    async def handle(msg):
+        try:
+            request = json.loads(msg.data.decode() or "{}")
+            if not isinstance(request, dict):
+                raise ValueError("request must be a JSON object")
+            response = await api(request)
+        except Exception as error:
+            logger.error("%s request failed: %s", name, error)
+            response = {"ok": False, "error": str(error)}
+        if msg.reply:
+            try:
+                await msg.respond(json.dumps(response).encode())
+            except Exception as error:
+                logger.error("Unable to answer %s request: %s", name, error)
+    return handle
 
 
 MAX_REACTION_CHARS = 16
@@ -809,7 +1010,6 @@ async def my_event_handler(event):
     await log_unseen_source(event, source_id)
     note_activity(event, source_id)
     real_chat_id = event.chat_id
-    message_link = get_message_link(event)
     entry = allowlist.get(source_id)
 
     if is_denied(entry):
@@ -821,24 +1021,9 @@ async def my_event_handler(event):
         if user_id is None and event.out:
             user_id = my_id
         for channelName in entry["destinations"]:
-            contractAddress = extract_ca(event.message.message)
-            is_tradeable = bool(re.search(r"pump\.fun", event.message.message, re.IGNORECASE))
-            message = {
-                "chatId": source_id,
-                "realChatId": real_chat_id,
-                "channelName": channelName,
-                "messageId": event.message.id,
-                "message": event.message.message,
-                "messageLink": message_link,
-                "userId": user_id,
-                "username": username,
-                "displayName": display_name,
-                "isOutgoing": bool(event.out),
-            }
-            if contractAddress:
-                message["contractAddress"] = contractAddress
-            if is_tradeable:
-                message["isTradeable"] = is_tradeable
+            message = build_payload(
+                event.message, event, source_id, real_chat_id, channelName, user_id, username, display_name
+            )
             await nats_client.publish(
                 config.NATS_SUBJECT, json.dumps(message).encode()
             )
@@ -848,7 +1033,7 @@ async def my_event_handler(event):
                 source_id,
                 channelName,
                 len(event.message.message or ''),
-                f", CA {contractAddress}" if contractAddress else "",
+                f", CA {message['contractAddress']}" if message.get("contractAddress") else "",
             )
             if DEBUG:
                 logger.info("Message text: %s", event.message.message)
