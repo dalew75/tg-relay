@@ -468,6 +468,16 @@ async def sources_api(request):
             "subject": config.NATS_SUBJECT,
             "sources": list_records(status),
         }
+    if op == "lookup":
+        # A chat id as relayed messages carry it (marked id) -> its source record, so a consumer
+        # (conversations' voice reply) checks a reply target against the allowlist, not the bus.
+        try:
+            source_id = source_id_from_chat_id(int(request.get("chatId")))
+        except (TypeError, ValueError):
+            return {"success": False, "error": "chatId must be a numeric chat id"}
+        if mgmt_group_id is not None and source_id == mgmt_group_id:
+            return {"success": True, "id": source_id, "source": None}
+        return {"success": True, "id": source_id, "source": record(source_id)}
     if op not in {"allow", "deny", "reset"}:
         return {"success": False, "error": f"unknown op {op!r}"}
     try:

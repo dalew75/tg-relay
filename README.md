@@ -227,6 +227,7 @@ request is a JSON object with an `op`:
 | Request | Does |
 |---------|------|
 | `{"op": "list", "status": "all"}` | Every source the relay has seen; `status` may be `allowed`, `pending`, `denied` or `all` (default) |
+| `{"op": "lookup", "chatId": -1001234567890}` | The source record for a chat id as relayed messages carry it (`source: null` = unknown, or the MGMT_GROUP); conversations' voice reply only answers chats that are `allowed` here |
 | `{"op": "allow", "id": 123, "label": "..."}` | Same as `/allow`: relay to `NATS_SUBJECT`; no `label` = derived from the source |
 | `{"op": "deny", "id": 123}` | Same as `/disallow`: silence the source (`denied`) |
 | `{"op": "reset", "id": 123}` | Same as `/reset`: forget it; its next message makes it `pending` again |
